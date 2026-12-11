@@ -177,6 +177,7 @@ enum wlr_vk_output_transform {
 	WLR_VK_OUTPUT_TRANSFORM_LUT3D = 3,
 	WLR_VK_OUTPUT_TRANSFORM_INVERSE_GAMMA22 = 4,
 	WLR_VK_OUTPUT_TRANSFORM_INVERSE_BT1886 = 5,
+	WLR_VK_OUTPUT_TRANSFORM_INVERSE_ST2084_PQ_ITM = 6,
 };
 
 struct wlr_vk_pipeline_key {
@@ -209,6 +210,7 @@ struct wlr_vk_render_format_setup {
 	VkPipeline output_pipe_identity;
 	VkPipeline output_pipe_srgb;
 	VkPipeline output_pipe_pq;
+	VkPipeline output_pipe_pq_itm;
 	VkPipeline output_pipe_lut3d;
 	VkPipeline output_pipe_gamma22;
 	VkPipeline output_pipe_bt1886;
@@ -368,12 +370,22 @@ struct wlr_vk_frag_texture_pcr_data {
 	float matrix[4][4]; // only a 3x3 subset is used
 	float alpha;
 	float luminance_multiplier;
+	float itm_sdr_nits;   // 0 disables SDR->HDR expansion
+	float itm_target_nits;
+	float itm_mode;       // 0 = BT.2446a ITM, 1 = linear luminance boost
+	float pq_tonemap_peak; // cd/m²; 0 disables PQ->panel tone mapping
+	float pq_brightness;   // luminance scale for PQ surfaces; 0/1 = unchanged
 };
 
 struct wlr_vk_frag_output_pcr_data {
 	float matrix[4][4]; // only a 3x3 subset is used
 	float lut_3d_offset;
 	float lut_3d_scale;
+	float itm_sdr_nits;
+	float itm_target_nits;
+	// HDR->SDR capture: linear gain restoring PQ-reference absolute
+	// luminance to SDR white (10000 / white_nits); 0 disables.
+	float capture_gain;
 };
 
 struct wlr_vk_texture_view {
@@ -427,6 +439,8 @@ struct wlr_vk_render_pass {
 	float projection[9];
 	bool failed;
 	bool two_pass; // rendering via intermediate blending buffer
+	bool has_hdr_content; // frame contains color-managed content, skip ITM
+	bool sdr_capture; // HDR->SDR capture: restore SDR white + inverse ITM
 	struct wlr_color_transform *color_transform;
 
 	struct wlr_drm_syncobj_timeline *signal_timeline;

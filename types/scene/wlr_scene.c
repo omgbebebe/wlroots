@@ -1,6 +1,8 @@
 #include <assert.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <wlr/backend.h>
 #include <wlr/render/swapchain.h>
 #include <wlr/render/drm_syncobj.h>
@@ -332,6 +334,22 @@ struct render_data {
 
 	struct wlr_render_pass *render_pass;
 	pixman_region32_t damage;
+
+	// Prototype (SDR->HDR ITM): non-zero when rendering into an HDR
+	// (PQ) frame with expansion enabled; SDR surfaces are expanded by
+	// the renderer towards this target luminance. hdr_expand_mode
+	// selects the curve: 0 = BT.2446a ITM, 1 = linear luminance boost.
+	float hdr_expand_target_nits;
+	float hdr_expand_sdr_nits;
+	float hdr_expand_mode;
+	// Prototype (PQ tone mapping): non-zero when the output is PQ and
+	// WLR_HDR_PQ_TONEMAP_NITS is set; PQ surfaces are tone-mapped to this
+	// peak by the renderer.
+	float hdr_pq_tonemap_peak;
+	// Prototype (PQ brightness): luminance scale for PQ surfaces (1.0 =
+	// unchanged), driven by WLR_HDR_PQ_BRIGHTNESS / the pq_brightness
+	// tuning key so the brightness control also dims native HDR content.
+	float hdr_pq_brightness;
 };
 
 static void logical_to_buffer_coords(pixman_region32_t *region, const struct render_data *data,
@@ -1551,6 +1569,19 @@ static void scene_entry_render(struct render_list_entry *entry, const struct ren
 				WLR_RENDER_BLEND_MODE_PREMULTIPLIED : WLR_RENDER_BLEND_MODE_NONE,
 			.transfer_function = scene_buffer->transfer_function,
 			.primaries = scene_buffer->primaries != 0 ? &primaries : NULL,
+			.hdr_expand_target_nits =
+				(scene_buffer->transfer_function == WLR_COLOR_TRANSFER_FUNCTION_ST2084_PQ ||
+				scene_buffer->transfer_function == WLR_COLOR_TRANSFER_FUNCTION_EXT_LINEAR ||
+				scene_buffer->primaries == WLR_COLOR_NAMED_PRIMARIES_BT2020) ?
+					0.0f : data->hdr_expand_target_nits,
+			.hdr_expand_sdr_nits = data->hdr_expand_sdr_nits,
+			.hdr_expand_mode = data->hdr_expand_mode,
+			.hdr_pq_tonemap_peak =
+				scene_buffer->transfer_function == WLR_COLOR_TRANSFER_FUNCTION_ST2084_PQ ?
+					data->hdr_pq_tonemap_peak : 0.0f,
+			.hdr_pq_brightness =
+				scene_buffer->transfer_function == WLR_COLOR_TRANSFER_FUNCTION_ST2084_PQ ?
+					data->hdr_pq_brightness : 0.0f,
 			.color_encoding = scene_buffer->color_encoding,
 			.color_range = scene_buffer->color_range,
 			.luminance_multiplier = &luminance_multiplier,
@@ -2251,6 +2282,18 @@ static bool scene_output_combine_color_transforms(
 		wlr_color_primaries_from_named(&primaries_srgb, WLR_COLOR_NAMED_PRIMARIES_SRGB);
 		struct wlr_color_primaries primaries;
 		wlr_color_primaries_from_named(&primaries, img_desc->primaries);
+		// Prototype: if the compositor committed the display's real
+		// (measured/EDID) primaries as the mastering primaries, convert
+		// into those instead of the named container primaries. Panels
+		// without internal gamut mapping (e.g. the P3-native ATNA40YK20
+		// fed a BT.2020 container) otherwise render every color rotated
+		// onto the wrong primaries — measured dE2000 up to ~8.
+		if (img_desc->mastering_display_primaries.white.x != 0) {
+			primaries = img_desc->mastering_display_primaries;
+		}
+		wlr_log(WLR_INFO, "HDR output transform: destination primaries R(%.4f,%.4f) G(%.4f,%.4f) B(%.4f,%.4f) W(%.4f,%.4f)",
+			primaries.red.x, primaries.red.y, primaries.green.x, primaries.green.y,
+			primaries.blue.x, primaries.blue.y, primaries.white.x, primaries.white.y);
 		float matrix[9];
 		wlr_color_primaries_transform_absolute_colorimetric(&primaries_srgb, &primaries, matrix);
 
@@ -2308,6 +2351,104 @@ cleanup_transforms:
 	wlr_color_transform_unref(inv_eotf);
 	wlr_color_transform_unref(user_gamma);
 	return result;
+}
+
+// Prototype (SDR->HDR ITM): live-tuning file override. homgb's HDR
+// widget writes $XDG_RUNTIME_DIR/wlr-hdr-itm.conf as key=value lines
+// (enable, sdr_nits, target_nits, mode=bt2446a|boost); wlroots re-reads
+// it whenever the mtime changes and the values replace the env-derived
+// ones for that frame. enable=0 turns expansion off while the output
+// stays in PQ mode. Cached per mtime; stat() per frame only.
+static void hdr_tune_file_override(struct wlr_scene_output *scene_output,
+		float *enable, float *sdr_nits, float *target_nits, float *mode,
+		float *pq_peak, float *pq_brightness) {
+	const char *runtime_dir = getenv("XDG_RUNTIME_DIR");
+	if (runtime_dir == NULL) {
+		return;
+	}
+	char path[512];
+	snprintf(path, sizeof(path), "%s/wlr-hdr-itm.conf", runtime_dir);
+	struct stat st;
+	static struct timespec cached_mtime;
+	static float cached_enable = -1, cached_sdr, cached_target, cached_mode,
+		cached_pq_peak, cached_pq_brightness;
+	if (stat(path, &st) != 0) {
+		return;
+	}
+	if (cached_enable >= 0 && st.st_mtim.tv_sec == cached_mtime.tv_sec
+			&& st.st_mtim.tv_nsec == cached_mtime.tv_nsec) {
+		*enable = cached_enable;
+		*sdr_nits = cached_sdr;
+		*target_nits = cached_target;
+		*mode = cached_mode;
+		*pq_peak = cached_pq_peak;
+		*pq_brightness = cached_pq_brightness;
+		return;
+	}
+	FILE *f = fopen(path, "r");
+	if (f == NULL) {
+		return;
+	}
+	float enable_v = 1, sdr_v = *sdr_nits, target_v = *target_nits,
+		mode_v = *mode, pq_peak_v = *pq_peak,
+		pq_brightness_v = *pq_brightness;
+	char line[128];
+	while (fgets(line, sizeof(line), f) != NULL) {
+		char *eq = strchr(line, '=');
+		if (eq == NULL) {
+			continue;
+		}
+		*eq = '\0';
+		char *value = eq + 1;
+		char *nl = strchr(value, '\n');
+		if (nl != NULL) {
+			*nl = '\0';
+		}
+		float num = strtof(value, NULL);
+		if (strcmp(line, "enable") == 0) {
+			enable_v = strcmp(value, "0") != 0;
+		} else if (strcmp(line, "sdr_nits") == 0 && num > 0) {
+			sdr_v = num;
+		} else if (strcmp(line, "target_nits") == 0 && num > 0) {
+			target_v = num;
+		} else if (strcmp(line, "pq_nits") == 0) {
+			// 0 disables PQ tone mapping; positive sets the panel peak
+			pq_peak_v = num >= 0 ? num : pq_peak_v;
+		} else if (strcmp(line, "pq_brightness") == 0) {
+			// luminance scale for PQ surfaces; <=0 resets to 1.0
+			pq_brightness_v = num > 0 ? num : 1.0f;
+		} else if (strcmp(line, "mode") == 0) {
+			if (strcmp(value, "boost") == 0) {
+				mode_v = 1;
+			} else if (strcmp(value, "curve") == 0) {
+				mode_v = 2;
+			} else {
+				mode_v = 0;
+			}
+		}
+	}
+	fclose(f);
+	// the scene renders on damage only — a tuning change must force a
+	// full redraw or the slider appears dead on a static screen
+	if (cached_enable >= 0 && (enable_v != cached_enable || sdr_v != cached_sdr
+			|| target_v != cached_target || mode_v != cached_mode
+			|| pq_peak_v != cached_pq_peak
+			|| pq_brightness_v != cached_pq_brightness)) {
+		scene_output_damage_whole(scene_output);
+	}
+	cached_mtime = st.st_mtim;
+	cached_enable = enable_v;
+	cached_sdr = sdr_v;
+	cached_target = target_v;
+	cached_mode = mode_v;
+	cached_pq_peak = pq_peak_v;
+	cached_pq_brightness = pq_brightness_v;
+	*enable = enable_v;
+	*sdr_nits = sdr_v;
+	*target_nits = target_v;
+	*mode = mode_v;
+	*pq_peak = pq_peak_v;
+	*pq_brightness = pq_brightness_v;
 }
 
 bool wlr_scene_output_build_state(struct wlr_scene_output *scene_output,
@@ -2377,6 +2518,66 @@ bool wlr_scene_output_build_state(struct wlr_scene_output *scene_output,
 
 	render_data.logical.width = render_data.trans_width / render_data.scale;
 	render_data.logical.height = render_data.trans_height / render_data.scale;
+
+	// Prototype (SDR->HDR ITM): expand SDR surfaces when the output is
+	// HDR (PQ image description) and expansion is enabled.
+	{
+		const char *env = getenv("WLR_HDR_ITM_ENABLE");
+		const struct wlr_output_image_description *img_desc =
+			output_pending_image_description(output, state);
+		if (env != NULL && env[0] != '\0' && strcmp(env, "0") != 0 &&
+				img_desc != NULL &&
+				img_desc->transfer_function == WLR_COLOR_TRANSFER_FUNCTION_ST2084_PQ) {
+			render_data.hdr_expand_sdr_nits = 203.0f;
+			const char *sdr_env = getenv("WLR_HDR_ITM_SDR_NITS");
+			if (sdr_env != NULL && sdr_env[0] != '\0') {
+				render_data.hdr_expand_sdr_nits = strtof(sdr_env, NULL);
+			}
+			render_data.hdr_expand_target_nits = 1000.0f;
+			const char *tgt_env = getenv("WLR_HDR_ITM_TARGET_NITS");
+			if (tgt_env != NULL && tgt_env[0] != '\0') {
+				render_data.hdr_expand_target_nits = strtof(tgt_env, NULL);
+			}
+			const char *mode_env = getenv("WLR_HDR_ITM_MODE");
+			if (mode_env != NULL) {
+				if (strcmp(mode_env, "boost") == 0) {
+					render_data.hdr_expand_mode = 1.0f;
+				} else if (strcmp(mode_env, "curve") == 0) {
+					render_data.hdr_expand_mode = 2.0f;
+				}
+			}
+			// Prototype (PQ tone mapping): tone-map PQ-tagged surfaces to
+			// the panel's real peak. WLR_HDR_PQ_TONEMAP_NITS sets the peak
+			// in cd/m² (unset/0 = absolute passthrough); the live-tuning
+			// file key pq_nits overrides per frame.
+			const char *pq_env = getenv("WLR_HDR_PQ_TONEMAP_NITS");
+			if (pq_env != NULL && pq_env[0] != '\0') {
+				render_data.hdr_pq_tonemap_peak = strtof(pq_env, NULL);
+			}
+			render_data.hdr_pq_brightness = 1.0f;
+			const char *pqb_env = getenv("WLR_HDR_PQ_BRIGHTNESS");
+			if (pqb_env != NULL && pqb_env[0] != '\0') {
+				render_data.hdr_pq_brightness = strtof(pqb_env, NULL);
+			}
+			// Live-tuning file (homgb HDR widget) wins over the env.
+			float tune_enable, tune_sdr = render_data.hdr_expand_sdr_nits,
+				tune_target = render_data.hdr_expand_target_nits,
+				tune_mode = render_data.hdr_expand_mode,
+				tune_pq_peak = render_data.hdr_pq_tonemap_peak,
+				tune_pq_brightness = render_data.hdr_pq_brightness;
+			hdr_tune_file_override(scene_output, &tune_enable, &tune_sdr,
+				&tune_target, &tune_mode, &tune_pq_peak, &tune_pq_brightness);
+			if (tune_enable == 0) {
+				render_data.hdr_expand_target_nits = 0;
+			} else {
+				render_data.hdr_expand_sdr_nits = tune_sdr;
+				render_data.hdr_expand_target_nits = tune_target;
+				render_data.hdr_expand_mode = tune_mode;
+			}
+			render_data.hdr_pq_tonemap_peak = tune_pq_peak;
+			render_data.hdr_pq_brightness = tune_pq_brightness;
+		}
+	}
 
 	struct render_list_constructor_data list_con = {
 		.box = render_data.logical,
@@ -2517,12 +2718,32 @@ bool wlr_scene_output_build_state(struct wlr_scene_output *scene_output,
 	}
 
 	scene_output->in_point++;
+	// Prototype (SDR->HDR ITM): detect content that already arrives in
+	// HDR terms. PQ or scRGB-linear transfer functions, or BT.2020
+	// primaries, mean the client color-managed into HDR; expanding again
+	// at the output stage would clip highlights. Plain sRGB/gamma-tagged
+	// surfaces are still SDR and are expanded.
+	bool has_hdr_content = false;
+	for (int i = 0; i < list_len; i++) {
+		struct render_list_entry *entry = &list_data[i];
+		if (entry->node->type != WLR_SCENE_NODE_BUFFER) {
+			continue;
+		}
+		struct wlr_scene_buffer *scene_buffer = wlr_scene_buffer_from_node(entry->node);
+		if (scene_buffer->transfer_function == WLR_COLOR_TRANSFER_FUNCTION_ST2084_PQ ||
+				scene_buffer->transfer_function == WLR_COLOR_TRANSFER_FUNCTION_EXT_LINEAR ||
+				scene_buffer->primaries == WLR_COLOR_NAMED_PRIMARIES_BT2020) {
+			has_hdr_content = true;
+			break;
+		}
+	}
 	struct wlr_render_pass *render_pass = wlr_renderer_begin_buffer_pass(output->renderer, buffer,
 			&(struct wlr_buffer_pass_options){
 		.timer = timer ? timer->render_timer : NULL,
 		.color_transform = scene_output->combined_color_transform,
 		.signal_timeline = scene_output->in_timeline,
 		.signal_point = scene_output->in_point,
+		.has_hdr_content = has_hdr_content,
 	});
 	if (render_pass == NULL) {
 		wlr_buffer_unlock(buffer);

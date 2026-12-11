@@ -235,7 +235,9 @@ static bool create_hdr_output_metadata_blob(struct wlr_drm_backend *drm,
 				.y = convert_cta861_color_coord(img_desc->mastering_display_primaries.white.y),
 			},
 			.max_display_mastering_luminance = img_desc->mastering_luminance.max,
-			.min_display_mastering_luminance = img_desc->mastering_luminance.min * 0.0001,
+			// CTA-861 encodes the minimum mastering luminance in
+			// 0.0001 cd/m² units; the wlroots API takes cd/m².
+			.min_display_mastering_luminance = img_desc->mastering_luminance.min * 10000,
 			.max_cll = img_desc->max_cll,
 			.max_fall = img_desc->max_fall,
 		},

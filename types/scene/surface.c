@@ -63,11 +63,14 @@ static int get_primaries_preference(enum wlr_color_named_primaries primaries) {
 }
 
 static void get_surface_preferred_image_description(struct wlr_surface *surface,
-		struct wlr_image_description_v1_data *out) {
+		struct wlr_scene *scene, struct wlr_image_description_v1_data *out) {
 	struct wlr_output_image_description preferred = {
 		.transfer_function = WLR_COLOR_TRANSFER_FUNCTION_GAMMA22,
 		.primaries = WLR_COLOR_NAMED_PRIMARIES_SRGB,
 	};
+	// Prototype: remember the description we adopted so its mastering
+	// metadata can be propagated below.
+	const struct wlr_output_image_description *adopted = NULL;
 
 	struct wlr_surface_output *surface_output;
 	wl_list_for_each(surface_output, &surface->current_outputs, link) {
@@ -79,8 +82,33 @@ static void get_surface_preferred_image_description(struct wlr_surface *surface,
 		if (get_tf_preference(preferred.transfer_function) < get_tf_preference(img_desc->transfer_function)) {
 			preferred.transfer_function = img_desc->transfer_function;
 		}
+		if (adopted == NULL || get_tf_preference(adopted->transfer_function) < get_tf_preference(img_desc->transfer_function)) {
+			adopted = img_desc;
+		}
 		if (get_primaries_preference(preferred.primaries) < get_primaries_preference(img_desc->primaries)) {
 			preferred.primaries = img_desc->primaries;
+		}
+	}
+
+	// Prototype: clients like mpv query the preferred description once at
+	// surface creation, before the surface is placed on any output, and
+	// never re-read it on preferred_changed. Falling back to the sRGB
+	// default tells them the display is an 80-nit SDR screen and they
+	// tone-map all HDR content down to 80 nits (measured with a
+	// spectrophotometer). Use the first scene output's description
+	// instead — it is what the surface will almost certainly land on.
+	if (adopted == NULL && scene != NULL) {
+		struct wlr_scene_output *scene_output;
+		wl_list_for_each(scene_output, &scene->outputs, link) {
+			const struct wlr_output_image_description *img_desc =
+				scene_output->output->image_description;
+			if (img_desc == NULL) {
+				continue;
+			}
+			preferred.transfer_function = img_desc->transfer_function;
+			preferred.primaries = img_desc->primaries;
+			adopted = img_desc;
+			break;
 		}
 	}
 
@@ -88,6 +116,21 @@ static void get_surface_preferred_image_description(struct wlr_surface *surface,
 		.tf_named = wlr_color_manager_v1_transfer_function_from_wlr(preferred.transfer_function),
 		.primaries_named = wlr_color_manager_v1_primaries_from_wlr(preferred.primaries),
 	};
+	// Prototype: propagate the mastering metadata of the adopted output
+	// so clients tone-map to the real display capability.
+	if (adopted != NULL) {
+		if (adopted->mastering_luminance.max > 0) {
+			out->has_mastering_luminance = true;
+			out->mastering_luminance.min = adopted->mastering_luminance.min;
+			out->mastering_luminance.max = adopted->mastering_luminance.max;
+		}
+		if (adopted->mastering_display_primaries.white.x != 0) {
+			out->has_mastering_display_primaries = true;
+			out->mastering_display_primaries = adopted->mastering_display_primaries;
+		}
+		out->max_cll = adopted->max_cll;
+		out->max_fall = adopted->max_fall;
+	}
 }
 
 static void handle_scene_buffer_outputs_update(
@@ -149,7 +192,7 @@ static void handle_scene_buffer_outputs_update(
 
 	if (scene->color_manager_v1 != NULL) {
 		struct wlr_image_description_v1_data img_desc = {0};
-		get_surface_preferred_image_description(surface->surface, &img_desc);
+		get_surface_preferred_image_description(surface->surface, scene, &img_desc);
 		wlr_color_manager_v1_set_surface_preferred_image_description(scene->color_manager_v1,
 			surface->surface, &img_desc);
 	}

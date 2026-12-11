@@ -1,13 +1,17 @@
 #include <assert.h>
 #include <pixman.h>
 #include <stdlib.h>
+#include <string.h>
+#include <drm_fourcc.h>
 #include <wlr/interfaces/wlr_ext_image_capture_source_v1.h>
 #include <wlr/types/wlr_buffer.h>
 #include <wlr/types/wlr_ext_image_copy_capture_v1.h>
 #include <wlr/types/wlr_seat.h>
+#include <wlr/render/color.h>
 #include <wlr/render/wlr_renderer.h>
 #include "ext-image-copy-capture-v1-protocol.h"
 #include "render/pixel_format.h"
+#include "types/capture_sdr_tonemap.h"
 
 #define IMAGE_COPY_CAPTURE_MANAGER_V1_VERSION 1
 
@@ -114,7 +118,37 @@ static bool copy_dmabuf(struct wlr_buffer *dst,
 	}
 
 	bool ok = false;
-	struct wlr_render_pass *pass = wlr_renderer_begin_buffer_pass(renderer, dst, NULL);
+	struct wlr_color_primaries src_primaries;
+	wlr_color_primaries_from_named(&src_primaries, WLR_COLOR_NAMED_PRIMARIES_BT2020);
+	uint32_t src_format = capture_buffer_format(src);
+	uint32_t dst_format = capture_buffer_format(dst);
+	bool sdr_capture = capture_needs_sdr_tonemap(src_format, dst_format) &&
+		capture_sdr_gain() > 0;
+	// HDR prototype: 10-bit targets (only advertised with
+	// WLR_SCREENCOPY_FORCE_8BIT=0) get a bit-faithful PQ->PQ copy --
+	// the texture stage PQ-decodes with an identity gamut matrix and
+	// the output stage re-encodes PQ, so consumers receive the native
+	// HDR stream (paired with the colorimetry xdpw attaches under
+	// XDPW_HDR_METADATA=1).
+	bool pq_passthrough = capture_is_10bit(src_format) && capture_is_10bit(dst_format);
+	struct wlr_color_transform *color_transform = NULL;
+	if (pq_passthrough) {
+		color_transform = wlr_color_transform_init_linear_to_inverse_eotf(
+			WLR_COLOR_TRANSFER_FUNCTION_ST2084_PQ);
+		if (color_transform == NULL) {
+			pq_passthrough = false;
+		}
+	}
+
+	struct wlr_render_pass *pass =
+		wlr_renderer_begin_buffer_pass(renderer, dst,
+			&(struct wlr_buffer_pass_options){
+				.sdr_capture = sdr_capture,
+				.color_transform = color_transform,
+			});
+	if (color_transform != NULL) {
+		wlr_color_transform_unref(color_transform);
+	}
 	if (!pass) {
 		goto out;
 	}
@@ -123,6 +157,9 @@ static bool copy_dmabuf(struct wlr_buffer *dst,
 		.texture = texture,
 		.clip = clip,
 		.blend_mode = WLR_RENDER_BLEND_MODE_NONE,
+		.transfer_function = (sdr_capture || pq_passthrough) ?
+			WLR_COLOR_TRANSFER_FUNCTION_ST2084_PQ : 0,
+		.primaries = sdr_capture ? &src_primaries : NULL,
 	});
 
 	ok = wlr_render_pass_submit(pass);
@@ -135,20 +172,52 @@ out:
 static bool copy_shm(void *data, uint32_t format, size_t stride,
 		struct wlr_buffer *src, struct wlr_renderer *renderer) {
 	// TODO: bypass renderer if source buffer supports data ptr access
-	struct wlr_texture *texture = wlr_texture_from_buffer(renderer, src);
-	if (!texture) {
-		return false;
+	struct wlr_texture *texture = NULL;
+	bool ok = false;
+	uint32_t src_format = capture_buffer_format(src);
+
+	if (capture_needs_sdr_tonemap(src_format, format)) {
+		// HDR->SDR capture: read the PQ source back in its native 10-bit
+		// format (a pure numeric copy), then convert CPU-side. The
+		// readback blit cannot convert PQ; delivering the values raw is
+		// what makes screenshots washed out on an HDR desktop.
+		texture = wlr_texture_from_buffer(renderer, src);
+		if (texture != NULL) {
+			size_t src_stride = src->width * 4;
+			void *src_data = malloc(src_stride * src->height);
+			if (src_data != NULL &&
+					wlr_texture_read_pixels(texture,
+						&(struct wlr_texture_read_pixels_options) {
+						.data = src_data,
+						.format = src_format,
+						.stride = src_stride,
+					}) &&
+					capture_sdr_tonemap_convert(data, format, stride,
+						src_data, src_format, src->width, src->height)) {
+				ok = true;
+			}
+			free(src_data);
+		}
 	}
 
-	// TODO: only copy damaged region
-	bool ok = wlr_texture_read_pixels(texture, &(struct wlr_texture_read_pixels_options){
-		.data = data,
-		.format = format,
-		.stride = stride,
-	});
+	if (!ok) {
+		if (texture == NULL) {
+			texture = wlr_texture_from_buffer(renderer, src);
+		}
+		if (texture != NULL) {
+			// TODO: only copy damaged region
+			ok = wlr_texture_read_pixels(texture,
+				&(struct wlr_texture_read_pixels_options){
+				.data = data,
+				.format = format,
+				.stride = stride,
+			});
+		}
+	}
 
-	wlr_texture_destroy(texture);
-
+	if (texture != NULL) {
+		wlr_texture_destroy(texture);
+	}
 	return ok;
 }
 

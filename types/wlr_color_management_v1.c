@@ -1,4 +1,5 @@
 #include <assert.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -148,6 +149,15 @@ static void image_desc_handle_get_information(struct wl_client *client,
 	struct wlr_color_luminances luminances;
 	wlr_color_transfer_function_get_default_luminance(
 		wlr_color_manager_v1_transfer_function_to_wlr(image_desc->data.tf_named), &luminances);
+	// Prototype: prefer the mastering luminance carried by the image
+	// description over the transfer function defaults. Clients tone-map
+	// HDR content to the advertised target luminance; reporting the PQ
+	// default (10000 cd/m²) for a ~600 cd/m² panel makes them send
+	// absolute PQ the display cannot reproduce (washed-out highlights).
+	if (image_desc->data.has_mastering_luminance) {
+		luminances.min = image_desc->data.mastering_luminance.min;
+		luminances.max = image_desc->data.mastering_luminance.max;
+	}
 
 	wp_image_description_info_v1_send_primaries_named(resource, image_desc->data.primaries_named);
 	wp_image_description_info_v1_send_primaries(resource,
@@ -159,16 +169,32 @@ static void image_desc_handle_get_information(struct wl_client *client,
 	wp_image_description_info_v1_send_luminances(resource,
 		round(luminances.min * 10000), round(luminances.max),
 		round(luminances.reference));
-	// TODO: send mastering display primaries and luminances here when we add
-	// support for features.set_mastering_display_primaries
+	// TODO: send mastering display primaries as target_primaries when the
+	// compositor committed real display primaries; clients gamut-map
+	// content into these before encoding (critical for panels without
+	// internal gamut mapping, e.g. P3-native panels fed a BT.2020
+	// container).
+	struct wlr_color_primaries target_primaries = primaries;
+	if (image_desc->data.has_mastering_display_primaries) {
+		target_primaries = image_desc->data.mastering_display_primaries;
+	}
 	wp_image_description_info_v1_send_target_primaries(resource,
-		encode_cie1931_coord(primaries.red.x), encode_cie1931_coord(primaries.red.y),
-		encode_cie1931_coord(primaries.green.x), encode_cie1931_coord(primaries.green.y),
-		encode_cie1931_coord(primaries.blue.x), encode_cie1931_coord(primaries.blue.y),
-		encode_cie1931_coord(primaries.white.x), encode_cie1931_coord(primaries.white.y));
+		encode_cie1931_coord(target_primaries.red.x), encode_cie1931_coord(target_primaries.red.y),
+		encode_cie1931_coord(target_primaries.green.x), encode_cie1931_coord(target_primaries.green.y),
+		encode_cie1931_coord(target_primaries.blue.x), encode_cie1931_coord(target_primaries.blue.y),
+		encode_cie1931_coord(target_primaries.white.x), encode_cie1931_coord(target_primaries.white.y));
 	wp_image_description_info_v1_send_target_luminance(resource,
 		round(luminances.min * 10000), round(luminances.max));
-	// TODO: send target_max_cll and target_max_fall
+	// Prototype: report the content light levels committed by the
+	// compositor instead of leaving them unset.
+	if (image_desc->data.max_cll > 0) {
+		wp_image_description_info_v1_send_target_max_cll(resource,
+			image_desc->data.max_cll);
+	}
+	if (image_desc->data.max_fall > 0) {
+		wp_image_description_info_v1_send_target_max_fall(resource,
+			image_desc->data.max_fall);
+	}
 	wp_image_description_info_v1_send_done(resource);
 	wl_resource_destroy(resource);
 }
@@ -269,6 +295,20 @@ static void cm_output_handle_get_image_description(struct wl_client *client,
 	if (image_desc != NULL) {
 		data.tf_named = wlr_color_manager_v1_transfer_function_from_wlr(image_desc->transfer_function);
 		data.primaries_named = wlr_color_manager_v1_primaries_from_wlr(image_desc->primaries);
+		// Prototype: propagate the mastering metadata the compositor
+		// committed (river sets the panel's real limits) so that
+		// get_information can report it to clients.
+		if (image_desc->mastering_luminance.max > 0) {
+			data.has_mastering_luminance = true;
+			data.mastering_luminance.min = image_desc->mastering_luminance.min;
+			data.mastering_luminance.max = image_desc->mastering_luminance.max;
+		}
+		if (image_desc->mastering_display_primaries.white.x != 0) {
+			data.has_mastering_display_primaries = true;
+			data.mastering_display_primaries = image_desc->mastering_display_primaries;
+		}
+		data.max_cll = image_desc->max_cll;
+		data.max_fall = image_desc->max_fall;
 	}
 	image_desc_create_ready(cm_output->manager, cm_output_resource, id, &data, true);
 }
@@ -832,6 +872,47 @@ static void manager_handle_get_surface_feedback(struct wl_client *client,
 		.tf_named = WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_GAMMA22,
 		.primaries_named = WP_COLOR_MANAGER_V1_PRIMARIES_SRGB,
 	};
+	// Prototype: in HDR sessions advertise the real output description
+	// from the start. Clients like mpv read the preferred description
+	// once at surface creation — before any scene output-enter update
+	// could correct it — and never re-read on preferred_changed, so the
+	// sRGB default (max 80 cd/m²) makes them tone-map all HDR content to
+	// an 80-nit target (verified with a spectrophotometer).
+	const char *hdr_env = getenv("WLR_RIVER_HDR");
+	if (hdr_env != NULL && hdr_env[0] != '\0' && strcmp(hdr_env, "0") != 0) {
+		float max_nits = 617, max_fall = 400;
+		const char *e = getenv("WLR_RIVER_HDR_MAX_NITS");
+		if (e != NULL && e[0] != '\0') {
+			max_nits = strtof(e, NULL);
+		}
+		e = getenv("WLR_RIVER_HDR_MAX_FALL_NITS");
+		if (e != NULL && e[0] != '\0') {
+			max_fall = strtof(e, NULL);
+		}
+		if (max_fall > max_nits) {
+			max_fall = max_nits;
+		}
+		surface_feedback->data = (struct wlr_image_description_v1_data){
+			.tf_named = WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_ST2084_PQ,
+			.primaries_named = WP_COLOR_MANAGER_V1_PRIMARIES_BT2020,
+			.has_mastering_luminance = true,
+			.mastering_luminance = { .min = 0.005f, .max = max_nits },
+			.max_cll = (uint32_t)max_nits,
+			.max_fall = (uint32_t)max_fall,
+		};
+		// Optional real display primaries ("rx,ry,gx,gy,bx,by,wx,wy"):
+		// clients gamut-map into these via target_primaries.
+		const char *prim_env = getenv("WLR_RIVER_HDR_PRIMARIES");
+		if (prim_env != NULL) {
+			struct wlr_color_primaries p;
+			if (sscanf(prim_env, "%f,%f,%f,%f,%f,%f,%f,%f",
+					&p.red.x, &p.red.y, &p.green.x, &p.green.y,
+					&p.blue.x, &p.blue.y, &p.white.x, &p.white.y) == 8) {
+				surface_feedback->data.has_mastering_display_primaries = true;
+				surface_feedback->data.mastering_display_primaries = p;
+			}
+		}
+	}
 
 	surface_feedback->surface_destroy.notify = surface_feedback_handle_surface_destroy;
 	wl_signal_add(&surface->events.destroy, &surface_feedback->surface_destroy);

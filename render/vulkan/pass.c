@@ -1,6 +1,9 @@
 #include <assert.h>
 #include <drm_fourcc.h>
+#include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #include <wlr/util/log.h>
 #include <wlr/render/color.h>
@@ -12,6 +15,93 @@
 
 static const struct wlr_render_pass_impl render_pass_impl;
 static const struct wlr_addon_interface vk_color_transform_impl;
+
+// Prototype: SDR -> HDR expansion (BT.2446-1 Method A ITM, ported from
+// gamescope). The primary path expands per-surface in the texture shader
+// (WLR_HDR_ITM_ENABLE, decided by the scene). This env gates the legacy
+// whole-frame output-stage expansion — only useful standalone; combining
+// both double-expands.
+static bool hdr_itm_output_enabled(void) {
+	const char *env = getenv("WLR_HDR_ITM_OUTPUT");
+	return env != NULL && env[0] != '\0' && strcmp(env, "0") != 0;
+}
+
+static float hdr_itm_env_nits(const char *name, float def) {
+	const char *env = getenv(name);
+	if (env == NULL || env[0] == '\0') {
+		return def;
+	}
+	char *end;
+	float v = strtof(env, &end);
+	return end != env && v > 0.0f ? v : def;
+}
+
+// HDR->SDR capture: linear gain that restores the PQ reference luminance
+// to SDR white (1.0 == sdr white) for frames captured from a PQ output
+// buffer. Returns 0 when disabled. The ITM state (env + the same
+// $XDG_RUNTIME_DIR/wlr-hdr-itm.conf live-tuning file the scene reads) is
+// honored so the capture inverts exactly what the output stage applied:
+// with SDR->HDR expansion active, SDR white sits at the ITM target
+// nits; otherwise at the 203 cd/m² PQ reference.
+static float hdr_capture_gain(void) {
+	const char *env = getenv("WLR_HDR_CAPTURE_TONEMAP");
+	if (env != NULL && (env[0] == '\0' || strcmp(env, "0") == 0)) {
+		return 0.0f;
+	}
+
+	float white_nits = 203.0f;
+	const char *itm_env = getenv("WLR_HDR_ITM_ENABLE");
+	bool itm_active = itm_env != NULL && itm_env[0] != '\0'
+		&& strcmp(itm_env, "0") != 0;
+	const char *tgt_env = getenv("WLR_HDR_ITM_TARGET_NITS");
+	if (tgt_env != NULL && tgt_env[0] != '\0') {
+		white_nits = strtof(tgt_env, NULL);
+	}
+
+	// Live-tuning file (homgb HDR widget), same reader inputs as
+	// wlr_scene.c: enable/sdr_nits/target_nits key=value lines.
+	const char *runtime_dir = getenv("XDG_RUNTIME_DIR");
+	if (runtime_dir != NULL) {
+		char path[512];
+		snprintf(path, sizeof(path), "%s/wlr-hdr-itm.conf", runtime_dir);
+		struct stat st;
+		if (stat(path, &st) == 0) {
+			FILE *f = fopen(path, "r");
+			if (f != NULL) {
+				char line[128];
+				while (fgets(line, sizeof(line), f) != NULL) {
+					char *eq = strchr(line, '=');
+					if (eq == NULL) {
+						continue;
+					}
+					*eq = '\0';
+					char *value = eq + 1;
+					char *nl = strchr(value, '\n');
+					if (nl != NULL) {
+						*nl = '\0';
+					}
+					if (strcmp(line, "enable") == 0) {
+						itm_active = strcmp(value, "0") != 0;
+					} else if (strcmp(line, "target_nits") == 0) {
+						float v = strtof(value, NULL);
+						if (v > 0) {
+							white_nits = v;
+						}
+					}
+				}
+				fclose(f);
+			}
+		}
+	}
+
+	if (!itm_active) {
+		white_nits = 203.0f;
+	}
+	if (white_nits <= 0) {
+		return 0.0f;
+	}
+	return 10000.0f / white_nits;
+}
 
 static struct wlr_vk_render_pass *get_render_pass(struct wlr_render_pass *wlr_pass) {
 	assert(wlr_pass->impl == &render_pass_impl);
@@ -276,9 +366,31 @@ static bool render_pass_submit(struct wlr_render_pass *wlr_pass) {
 			wlr_matrix_identity(matrix);
 		}
 
+		// ITM only handles the plain matrix + inverse-EOTF path; a 3D LUT
+		// color transform already encodes the full output conversion. ITM
+		// must also be skipped when the frame contains color-managed
+		// content (e.g. PQ surfaces sent by HDR-aware clients): those are
+		// already in HDR terms and expanding them again clips highlights.
+		bool itm = tf == WLR_COLOR_TRANSFER_FUNCTION_ST2084_PQ && !need_lut
+			&& !pass->has_hdr_content && hdr_itm_output_enabled();
+
+		// Prototype instrumentation: log ITM state transitions only.
+		static bool itm_logged_state = false;
+		if (itm != itm_logged_state) {
+			itm_logged_state = itm;
+			wlr_log(WLR_INFO, "HDR ITM: %s (hdr_content=%d)",
+				itm ? "expanding" : "pass-through", pass->has_hdr_content);
+		}
+
 		struct wlr_vk_frag_output_pcr_data frag_pcr_data = {
 			.lut_3d_offset = 0.5f / dim,
 			.lut_3d_scale = (float)(dim - 1) / dim,
+			.itm_sdr_nits = itm ? hdr_itm_env_nits("WLR_HDR_ITM_SDR_NITS", 203.0f) : 203.0f,
+			.itm_target_nits = itm ? hdr_itm_env_nits("WLR_HDR_ITM_TARGET_NITS", 1000.0f) : 1000.0f,
+			.capture_gain = pass->sdr_capture &&
+				(tf == WLR_COLOR_TRANSFER_FUNCTION_SRGB ||
+				tf == WLR_COLOR_TRANSFER_FUNCTION_GAMMA22) ?
+				hdr_capture_gain() : 0.0f,
 		};
 
 		encode_color_matrix(matrix, frag_pcr_data.matrix);
@@ -295,7 +407,9 @@ static bool render_pass_submit(struct wlr_render_pass *wlr_pass) {
 				pipeline = render_buffer->two_pass.render_setup->output_pipe_srgb;
 				break;
 			case WLR_COLOR_TRANSFER_FUNCTION_ST2084_PQ:
-				pipeline = render_buffer->two_pass.render_setup->output_pipe_pq;
+				pipeline = itm ?
+					render_buffer->two_pass.render_setup->output_pipe_pq_itm :
+					render_buffer->two_pass.render_setup->output_pipe_pq;
 				break;
 			case WLR_COLOR_TRANSFER_FUNCTION_GAMMA22:
 				pipeline = render_buffer->two_pass.render_setup->output_pipe_gamma22;
@@ -917,7 +1031,38 @@ static void render_pass_add_texture(struct wlr_render_pass *wlr_pass,
 		.alpha = alpha,
 		.luminance_multiplier = luminance_multiplier,
 	};
+	// Prototype (SDR->HDR ITM): only SDR transfer functions may be
+	// expanded; PQ and scRGB-linear content is already in HDR terms.
+	if ((tf == WLR_COLOR_TRANSFER_FUNCTION_GAMMA22 ||
+			tf == WLR_COLOR_TRANSFER_FUNCTION_SRGB ||
+			tf == WLR_COLOR_TRANSFER_FUNCTION_BT1886) &&
+			options->hdr_expand_target_nits > 0.0f) {
+		frag_pcr_data.itm_target_nits = options->hdr_expand_target_nits;
+		frag_pcr_data.itm_sdr_nits = options->hdr_expand_sdr_nits > 0.0f ?
+			options->hdr_expand_sdr_nits : 203.0f;
+		frag_pcr_data.itm_mode = options->hdr_expand_mode;
+	}
+	// Prototype (PQ tone mapping): only PQ-tagged surfaces carry absolute
+	// luminance that can exceed the panel's real capability.
+	if (tf == WLR_COLOR_TRANSFER_FUNCTION_ST2084_PQ) {
+		if (options->hdr_pq_tonemap_peak > 0.0f) {
+			frag_pcr_data.pq_tonemap_peak = options->hdr_pq_tonemap_peak;
+		}
+		if (options->hdr_pq_brightness > 0.0f) {
+			frag_pcr_data.pq_brightness = options->hdr_pq_brightness;
+		}
+	}
 	encode_color_matrix(color_matrix, frag_pcr_data.matrix);
+
+	// Prototype instrumentation: log once when per-surface expansion starts.
+	static bool itm_tex_logged = false;
+	if (frag_pcr_data.itm_target_nits > 0 && !itm_tex_logged) {
+		itm_tex_logged = true;
+		wlr_log(WLR_INFO, "HDR ITM: per-surface expansion active (target=%.0f sdr=%.0f mode=%s)",
+			frag_pcr_data.itm_target_nits, frag_pcr_data.itm_sdr_nits,
+			frag_pcr_data.itm_mode > 1.5f ? "curve" :
+			frag_pcr_data.itm_mode > 0.5f ? "boost" : "bt2446a");
+	}
 
 	bind_pipeline(pass, pipe->vk);
 
@@ -1290,6 +1435,8 @@ struct wlr_vk_render_pass *vulkan_begin_render_pass(struct wlr_vk_renderer *rend
 	wlr_render_pass_init(&pass->base, &render_pass_impl);
 	pass->renderer = renderer;
 	pass->two_pass = using_two_pass_pathway;
+	pass->has_hdr_content = options != NULL && options->has_hdr_content;
+	pass->sdr_capture = options != NULL && options->sdr_capture;
 	if (options != NULL && options->color_transform != NULL) {
 		pass->color_transform = wlr_color_transform_ref(options->color_transform);
 	}

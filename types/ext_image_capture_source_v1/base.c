@@ -12,6 +12,37 @@
 #include "ext-image-capture-source-v1-protocol.h"
 #include "render/wlr_renderer.h"
 
+// Force 8-bit capture buffers (Hyprland's misc:screencopy_force_8b
+// equivalent, hyprwm/Hyprland#11623 + #12125). When the source runs a
+// 10-bit format (e.g. an HDR/PQ output image description), capture
+// clients such as PipeWire via xdg-desktop-portal-wlr cannot consume
+// the 10-bit buffers and fail with "no more input formats" or a black
+// stream. Advertise only 8-bit formats instead; the capture itself
+// renders the source texture into the session buffer, converting in
+// the renderer.
+// Enabled by default (a no-op for 8-bit sources);
+// WLR_SCREENCOPY_FORCE_8BIT=0 restores native-format capture.
+static bool capture_force_8bit_enabled(void) {
+	static int enabled = -1;
+	if (enabled < 0) {
+		const char *env = getenv("WLR_SCREENCOPY_FORCE_8BIT");
+		enabled = env == NULL || env[0] != '0';
+	}
+	return enabled;
+}
+
+static bool capture_format_is_10bit(uint32_t format) {
+	switch (format) {
+	case DRM_FORMAT_XRGB2101010:
+	case DRM_FORMAT_XBGR2101010:
+	case DRM_FORMAT_ARGB2101010:
+	case DRM_FORMAT_ABGR2101010:
+		return true;
+	default:
+		return false;
+	}
+}
+
 static void source_handle_destroy(struct wl_client *client,
 		struct wl_resource *source_resource) {
 	wl_resource_destroy(source_resource);
@@ -94,6 +125,10 @@ static uint32_t get_swapchain_shm_format(struct wlr_swapchain *swapchain,
 	uint32_t format = wlr_texture_preferred_read_format(texture);
 	wlr_texture_destroy(texture);
 
+	if (capture_force_8bit_enabled() && capture_format_is_10bit(format)) {
+		format = DRM_FORMAT_XRGB8888;
+	}
+
 	return format;
 }
 
@@ -137,7 +172,12 @@ bool wlr_ext_image_capture_source_v1_set_constraints_from_swapchain(struct wlr_e
 		wlr_drm_format_set_finish(&source->dmabuf_formats);
 		source->dmabuf_formats = (struct wlr_drm_format_set){0};
 
-		add_drm_format(&source->dmabuf_formats, &swapchain->format);
+		// With force-8-bit, withhold a 10-bit swapchain format so clients
+		// can only pick the 8-bit fallbacks added below.
+		if (!capture_force_8bit_enabled() ||
+				!capture_format_is_10bit(swapchain->format.format)) {
+			add_drm_format(&source->dmabuf_formats, &swapchain->format);
+		}
 
 		const struct wlr_drm_format_set *render_formats =
 			wlr_renderer_get_render_formats(renderer);

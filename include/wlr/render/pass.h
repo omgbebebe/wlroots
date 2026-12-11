@@ -46,6 +46,25 @@ struct wlr_buffer_pass_options {
 	 */
 	struct wlr_drm_syncobj_timeline *signal_timeline;
 	uint64_t signal_point;
+
+	/* Prototype (SDR->HDR ITM): true if the frame contains color-managed
+	 * content (e.g. PQ surfaces), in which case output-stage SDR expansion
+	 * must not be applied. Compositor-provided hint. */
+	bool has_hdr_content;
+
+	/* Prototype (HDR->SDR capture): true when this pass renders an
+	 * SDR-bound copy of an HDR (PQ) frame — i.e. a screencopy or
+	 * ext-image-copy-capture into an 8-bit buffer. The renderer then
+	 * applies the inverse conversion at the output stage: the frame is
+	 * PQ-decoded by the texture stage (callers must tag the source with
+	 * .transfer_function = ST2084_PQ and BT.2020 primaries), boosted
+	 * back from the PQ reference luminance to SDR white, optionally
+	 * de-boosted by the inverse ITM gain, and only then encoded to the
+	 * 8-bit target. Without this, captures of a PQ output contain raw
+	 * PQ code values, which clients interpret as sRGB — the classic
+	 * washed-out screenshot on an HDR desktop. WLR_HDR_CAPTURE_TONEMAP=0
+	 * disables. */
+	bool sdr_capture;
 };
 
 /**
@@ -122,6 +141,34 @@ struct wlr_render_texture_options {
 	 */
 	struct wlr_drm_syncobj_timeline *wait_timeline;
 	uint64_t wait_point;
+
+	/* Prototype (SDR->HDR ITM): if hdr_expand_target_nits is non-zero,
+	 * expand linear SDR color towards this target luminance (cd/m²) using
+	 * hdr_expand_sdr_nits as the source reference white. Zero (default)
+	 * disables expansion. Must only be set for SDR (non-PQ, non-linear,
+	 * sRGB-primaries) content when rendering into an HDR frame.
+	 * hdr_expand_mode selects the expansion curve: 0 (default) applies
+	 * BT.2446-1 Method A inverse tone mapping; 1 applies a plain linear
+	 * luminance gain (hue/saturation preserving, KWin sdrbrightness-style);
+	 * 2 applies a luma-only curve (full gain through the mids, smooth
+	 * shoulder into the target — chroma/hue preserved, no highlight
+	 * clipping). */
+	float hdr_expand_target_nits;
+	float hdr_expand_sdr_nits;
+	float hdr_expand_mode;
+
+	/* Prototype (PQ tone mapping): if non-zero and the texture is tagged
+	 * ST2084 PQ, compress luminance above 75% of this peak (cd/m²) with
+	 * an exponential shoulder, so content mastered brighter than the
+	 * display keeps highlight gradation instead of hitting the panel's
+	 * hard roll-off. Only set for PQ surfaces when the output is PQ. */
+	float hdr_pq_tonemap_peak;
+
+	/* Prototype (PQ brightness): if non-zero and the texture is tagged
+	 * ST2084 PQ, scale its absolute luminance by this factor (1.0 =
+	 * unchanged). Lets the compositor's brightness control dim native
+	 * HDR content, which bypasses the SDR->HDR expansion. */
+	float hdr_pq_brightness;
 };
 
 /**

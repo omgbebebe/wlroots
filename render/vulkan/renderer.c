@@ -174,6 +174,7 @@ static void destroy_render_format_setup(struct wlr_vk_renderer *renderer,
 	vkDestroyPipeline(dev, setup->output_pipe_identity, NULL);
 	vkDestroyPipeline(dev, setup->output_pipe_srgb, NULL);
 	vkDestroyPipeline(dev, setup->output_pipe_pq, NULL);
+	vkDestroyPipeline(dev, setup->output_pipe_pq_itm, NULL);
 	vkDestroyPipeline(dev, setup->output_pipe_lut3d, NULL);
 	vkDestroyPipeline(dev, setup->output_pipe_gamma22, NULL);
 	vkDestroyPipeline(dev, setup->output_pipe_bt1886, NULL);
@@ -2403,6 +2404,11 @@ static struct wlr_vk_render_format_setup *find_or_create_render_setup(
 		if (!init_blend_to_output_pipeline(
 				renderer, setup->render_pass, renderer->output_pipe_layout,
 				&setup->output_pipe_pq, WLR_VK_OUTPUT_TRANSFORM_INVERSE_ST2084_PQ)) {
+			goto error;
+		}
+		if (!init_blend_to_output_pipeline(
+				renderer, setup->render_pass, renderer->output_pipe_layout,
+				&setup->output_pipe_pq_itm, WLR_VK_OUTPUT_TRANSFORM_INVERSE_ST2084_PQ_ITM)) {
 			goto error;
 		}
 		if (!init_blend_to_output_pipeline(

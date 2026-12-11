@@ -636,6 +636,29 @@ static void server_new_output(struct wl_listener *listener, void *data) {
 	wlr_output_commit_state(wlr_output, &state);
 	wlr_output_state_finish(&state);
 
+	/* HDR/ITM prototype test hook: force a PQ image description and fill
+	 * the output with a mid-gray rect so the output pass always renders. */
+	if (getenv("TINYWL_HDR") != NULL) {
+		struct wlr_output_image_description desc = {
+			.primaries = WLR_COLOR_NAMED_PRIMARIES_BT2020,
+			.transfer_function = WLR_COLOR_TRANSFER_FUNCTION_ST2084_PQ,
+			.mastering_luminance = { .min = 0.005, .max = 1000 },
+			.max_cll = 1000,
+			.max_fall = 400,
+		};
+		wlr_output_state_init(&state);
+		wlr_output_state_set_image_description(&state, &desc);
+		if (!wlr_output_commit_state(wlr_output, &state)) {
+			wlr_log(WLR_ERROR, "failed to set HDR image description on %s",
+				wlr_output->name);
+		}
+		wlr_output_state_finish(&state);
+
+		float color[4] = { 0.5f, 0.5f, 0.5f, 1.0f };
+		wlr_scene_rect_create(&server->scene->tree, wlr_output->width,
+			wlr_output->height, color);
+	}
+
 	/* Allocates and configures our state for this output */
 	struct tinywl_output *output = calloc(1, sizeof(*output));
 	output->wlr_output = wlr_output;

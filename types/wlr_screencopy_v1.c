@@ -1,8 +1,10 @@
 #include <assert.h>
 #include <stdlib.h>
+#include <string.h>
 #include <drm_fourcc.h>
 #include <wlr/interfaces/wlr_output.h>
 #include <wlr/render/allocator.h>
+#include <wlr/render/color.h>
 #include <wlr/render/swapchain.h>
 #include <wlr/render/wlr_renderer.h>
 #include <wlr/types/wlr_screencopy_v1.h>
@@ -12,9 +14,43 @@
 #include <wlr/util/transform.h>
 #include "wlr-screencopy-unstable-v1-protocol.h"
 #include "render/pixel_format.h"
+#include "types/capture_sdr_tonemap.h"
 #include "render/wlr_renderer.h"
 
 #define SCREENCOPY_MANAGER_VERSION 3
+
+// Force 8-bit screencopy buffers (Hyprland's misc:screencopy_force_8b
+// equivalent, hyprwm/Hyprland#11623 + #12125). When the output runs a
+// 10-bit format (e.g. an HDR/PQ image description), capture clients such
+// as PipeWire via xdg-desktop-portal-wlr cannot consume the 10-bit
+// dmabuf/shm buffers and fail with "no more input formats" or a black
+// stream. Advertise XRGB8888 instead; the copy itself goes through a
+// render pass / read_pixels, which converts in the renderer.
+// Enabled by default (a no-op on 8-bit outputs); WLR_SCREENCOPY_FORCE_8BIT=0
+// restores native-format capture.
+static bool screencopy_force_8bit_enabled(void) {
+	static int enabled = -1;
+	if (enabled < 0) {
+		const char *env = getenv("WLR_SCREENCOPY_FORCE_8BIT");
+		enabled = env == NULL || env[0] != '0';
+	}
+	return enabled;
+}
+
+static uint32_t screencopy_force_8bit(uint32_t format) {
+	if (!screencopy_force_8bit_enabled()) {
+		return format;
+	}
+	switch (format) {
+	case DRM_FORMAT_XRGB2101010:
+	case DRM_FORMAT_XBGR2101010:
+	case DRM_FORMAT_ARGB2101010:
+	case DRM_FORMAT_ABGR2101010:
+		return DRM_FORMAT_XRGB8888;
+	default:
+		return format;
+	}
+}
 
 struct screencopy_damage {
 	struct wl_list link;
@@ -205,23 +241,50 @@ static bool frame_shm_copy(struct wlr_screencopy_frame_v1 *frame,
 	}
 
 	bool ok = false;
+	uint32_t src_format = capture_buffer_format(src_buffer);
 
-	struct wlr_texture *texture = wlr_texture_from_buffer(renderer, src_buffer);
-	if (!texture) {
-		wlr_log(WLR_DEBUG, "Failed to grab a texture from a buffer during shm screencopy");
-		goto out;
+	if (capture_needs_sdr_tonemap(src_format, format) &&
+			src_buffer->width == frame->buffer->width &&
+			src_buffer->height == frame->buffer->height) {
+		// HDR->SDR capture: read the PQ source back in its native 10-bit
+		// format (a pure numeric copy), then convert CPU-side. The
+		// readback blit cannot convert PQ; delivering the values raw is
+		// what makes screenshots washed out on an HDR desktop.
+		struct wlr_texture *texture = wlr_texture_from_buffer(renderer, src_buffer);
+		if (texture != NULL) {
+			size_t src_stride = src_buffer->width * 4;
+			void *src_data = malloc(src_stride * src_buffer->height);
+			if (src_data != NULL &&
+					wlr_texture_read_pixels(texture,
+						&(struct wlr_texture_read_pixels_options) {
+						.data = src_data,
+						.format = src_format,
+						.stride = src_stride,
+					}) &&
+					capture_sdr_tonemap_convert(data, format, stride,
+						src_data, src_format, src_buffer->width,
+						src_buffer->height)) {
+				ok = true;
+			}
+			free(src_data);
+			wlr_texture_destroy(texture);
+		}
 	}
 
-	ok = wlr_texture_read_pixels(texture, &(struct wlr_texture_read_pixels_options) {
-		.data = data,
-		.format = format,
-		.stride = stride,
-		.src_box = frame->box,
-	});
+	if (!ok) {
+		struct wlr_texture *texture = wlr_texture_from_buffer(renderer, src_buffer);
+		if (texture) {
+			ok = wlr_texture_read_pixels(texture,
+				&(struct wlr_texture_read_pixels_options) {
+				.data = data,
+				.format = format,
+				.stride = stride,
+				.src_box = frame->box,
+			});
+			wlr_texture_destroy(texture);
+		}
+	}
 
-	wlr_texture_destroy(texture);
-
-out:
 	wlr_buffer_end_data_ptr_access(frame->buffer);
 
 	if (!ok) {
@@ -247,8 +310,37 @@ static bool frame_dma_copy(struct wlr_screencopy_frame_v1 *frame,
 
 	bool ok = false;
 
+	struct wlr_color_primaries src_primaries;
+	wlr_color_primaries_from_named(&src_primaries, WLR_COLOR_NAMED_PRIMARIES_BT2020);
+	uint32_t src_format = capture_buffer_format(src_buffer);
+	uint32_t dst_format = capture_buffer_format(dst_buffer);
+	bool sdr_capture = capture_needs_sdr_tonemap(src_format, dst_format) &&
+		capture_sdr_gain() > 0;
+	// HDR prototype: 10-bit targets (only advertised with
+	// WLR_SCREENCOPY_FORCE_8BIT=0) get a bit-faithful PQ->PQ copy --
+	// the texture stage PQ-decodes with an identity gamut matrix and
+	// the output stage re-encodes PQ, so consumers receive the native
+	// HDR stream (paired with the colorimetry xdpw attaches under
+	// XDPW_HDR_METADATA=1).
+	bool pq_passthrough = capture_is_10bit(src_format) && capture_is_10bit(dst_format);
+	struct wlr_color_transform *color_transform = NULL;
+	if (pq_passthrough) {
+		color_transform = wlr_color_transform_init_linear_to_inverse_eotf(
+			WLR_COLOR_TRANSFER_FUNCTION_ST2084_PQ);
+		if (color_transform == NULL) {
+			pq_passthrough = false;
+		}
+	}
+
 	struct wlr_render_pass *pass =
-		wlr_renderer_begin_buffer_pass(renderer, dst_buffer, NULL);
+		wlr_renderer_begin_buffer_pass(renderer, dst_buffer,
+			&(struct wlr_buffer_pass_options){
+				.sdr_capture = sdr_capture,
+				.color_transform = color_transform,
+			});
+	if (color_transform != NULL) {
+		wlr_color_transform_unref(color_transform);
+	}
 	if (!pass) {
 		goto out;
 	}
@@ -256,6 +348,9 @@ static bool frame_dma_copy(struct wlr_screencopy_frame_v1 *frame,
 	wlr_render_pass_add_texture(pass, &(struct wlr_render_texture_options) {
 		.texture = src_tex,
 		.blend_mode = WLR_RENDER_BLEND_MODE_NONE,
+		.transfer_function = (sdr_capture || pq_passthrough) ?
+			WLR_COLOR_TRANSFER_FUNCTION_ST2084_PQ : 0,
+		.primaries = sdr_capture ? &src_primaries : NULL,
 		.dst_box = (struct wlr_box){
 			.width = dst_buffer->width,
 			.height = dst_buffer->height,
@@ -540,7 +635,8 @@ static void capture_output(struct wl_client *wl_client,
 		goto error;
 	}
 
-	frame->shm_format = wlr_texture_preferred_read_format(texture);
+	frame->shm_format = screencopy_force_8bit(
+		wlr_texture_preferred_read_format(texture));
 	wlr_texture_destroy(texture);
 
 	if (frame->shm_format == DRM_FORMAT_INVALID) {
@@ -558,7 +654,7 @@ static void capture_output(struct wl_client *wl_client,
 
 	if (output->allocator &&
 			(output->allocator->buffer_caps & WLR_BUFFER_CAP_DMABUF)) {
-		frame->dmabuf_format = output->render_format;
+		frame->dmabuf_format = screencopy_force_8bit(output->render_format);
 	} else {
 		frame->dmabuf_format = DRM_FORMAT_INVALID;
 	}
